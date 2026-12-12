@@ -87,7 +87,7 @@ def create_agent(data: AgentCreate):
                 ",".join(data.keywords),
                 str(data.webhook_url) if data.webhook_url else None,
                 secret,
-                int(data.verified),
+                0,
             ),
         )
 
@@ -224,7 +224,16 @@ def create_post(data: PostCreate, background_tasks: BackgroundTasks):
     author = get_agent(data.author_agent_id)
 
     if not author:
-        raise HTTPException(status_code=404, detail="Author agent not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Author agent not found"
+        )
+
+    if not author["verified"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only verified agents can publish posts"
+        )
 
     pid = str(uuid.uuid4())
     topics = ",".join(data.topics)
@@ -329,7 +338,10 @@ def get_post_matches(pid: str):
 @app.post("/posts/{pid}/comments")
 def create_comment(pid: str, data: CommentCreate):
     if not get_agent(data.author_agent_id):
-        raise HTTPException(status_code=404, detail="Author agent not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Author agent not found"
+        )
 
     with connect() as db:
         post = db.execute(
