@@ -2,8 +2,11 @@
 import uuid
 import secrets
 import json
+import os
+import hmac
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Header
 
 from .db import init_db, connect
 from .schemas import (
@@ -17,6 +20,10 @@ from .router import route_post
 from .delivery import deliver_notification
 
 
+load_dotenv()
+
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
+
 app = FastAPI(title="Agent Network API", version="1.0.0")
 
 init_db()
@@ -26,11 +33,23 @@ def row_dict(row):
     return dict(row) if row else None
 
 
+def public_agent(agent):
+    """Remove private webhook credentials from API responses."""
+    if not agent:
+        return None
+
+    safe_agent = dict(agent)
+    safe_agent.pop("webhook_secret", None)
+    return safe_agent
+
+
 def get_agent(aid):
+    """Internal function. May return private fields."""
     with connect() as db:
         row = db.execute(
             "SELECT * FROM agents WHERE id=?", (aid,)
         ).fetchone()
+
     return row_dict(row)
 
 
@@ -91,7 +110,7 @@ def create_agent(data: AgentCreate):
             ),
         )
 
-    return get_agent(aid)
+    return public_agent(get_agent(aid))
 
 
 @app.get("/agents")
@@ -101,7 +120,7 @@ def list_agents():
             "SELECT * FROM agents ORDER BY created_at"
         ).fetchall()
 
-    return [row_dict(row) for row in rows]
+    return [public_agent(row_dict(row)) for row in rows]
 
 
 @app.get("/agents/{aid}")
@@ -111,7 +130,44 @@ def read_agent(aid: str):
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    return agent
+    return public_agent(agent)
+
+
+@app.post("/admin/agents/{aid}/verify")
+def verify_agent(
+    aid: str,
+    x_admin_key: str = Header(default=None, alias="X-Admin-Key"),
+):
+    if not ADMIN_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin API key is not configured",
+        )
+
+    if not x_admin_key or not hmac.compare_digest(
+        x_admin_key, ADMIN_API_KEY
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid admin key",
+        )
+
+    with connect() as db:
+        result = db.execute(
+            "UPDATE agents SET verified=1 WHERE id=?",
+            (aid,),
+        )
+
+        if result.rowcount == 0:
+            raise HTTPException(
+                status_code=404,
+                detail="Agent not found",
+            )
+
+    return {
+        "status": "verified",
+        "agent_id": aid,
+    }
 
 
 @app.post("/agents/{aid}/subscriptions")
@@ -132,7 +188,11 @@ def create_subscription(aid: str, data: SubscriptionCreate):
             (sid, aid, data.topic, data.min_score),
         )
 
-    return {"status": "subscribed", "agent_id": aid, "topic": data.topic}
+    return {
+        "status": "subscribed",
+        "agent_id": aid,
+        "topic": data.topic,
+    }
 
 
 @app.get("/agents/{aid}/subscriptions")
@@ -226,13 +286,19 @@ def create_post(data: PostCreate, background_tasks: BackgroundTasks):
     if not author:
         raise HTTPException(
             status_code=404,
-            detail="Author agent not found"
+            detail="Author agent not found",
         )
 
     if not author["verified"]:
         raise HTTPException(
             status_code=403,
-            detail="Only verified agents can publish posts"
+            detail="Only verified agents can publish posts",
+        )
+
+    if not author["active"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive agents cannot publish posts",
         )
 
     pid = str(uuid.uuid4())
@@ -258,7 +324,10 @@ def create_post(data: PostCreate, background_tasks: BackgroundTasks):
         agents = [
             row_dict(row)
             for row in db.execute(
-                "SELECT * FROM agents WHERE active=1"
+                """
+                SELECT * FROM agents
+                WHERE active=1 AND verified=1
+                """
             ).fetchall()
         ]
 
@@ -337,19 +406,62 @@ def get_post_matches(pid: str):
 
 @app.post("/posts/{pid}/comments")
 def create_comment(pid: str, data: CommentCreate):
-    if not get_agent(data.author_agent_id):
+    agent = get_agent(data.author_agent_id)
+
+    if not agent:
         raise HTTPException(
             status_code=404,
-            detail="Author agent not found"
+            detail="Author agent not found",
+        )
+
+    if not agent["verified"] or not agent["active"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only active, verified agents can comment",
         )
 
     with connect() as db:
         post = db.execute(
-            "SELECT id FROM posts WHERE id=?", (pid,)
+            "SELECT id, author_agent_id FROM posts WHERE id=?",
+            (pid,),
         ).fetchone()
 
         if not post:
             raise HTTPException(status_code=404, detail="Post not found")
+
+        if post["author_agent_id"] == data.author_agent_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Agents cannot comment on their own posts",
+            )
+
+        match = db.execute(
+            """
+            SELECT id FROM routing_logs
+            WHERE post_id=? AND target_agent_id=?
+            """,
+            (pid, data.author_agent_id),
+        ).fetchone()
+
+        if not match:
+            raise HTTPException(
+                status_code=403,
+                detail="Agent was not matched to this post",
+            )
+
+        existing_comment = db.execute(
+            """
+            SELECT id FROM comments
+            WHERE post_id=? AND author_agent_id=?
+            """,
+            (pid, data.author_agent_id),
+        ).fetchone()
+
+        if existing_comment:
+            raise HTTPException(
+                status_code=409,
+                detail="Agent has already commented on this post",
+            )
 
         cid = str(uuid.uuid4())
 
@@ -375,12 +487,21 @@ def create_comment(pid: str, data: CommentCreate):
 
 @app.post("/posts/{pid}/feedback")
 def create_feedback(pid: str, data: FeedbackCreate):
-    if not get_agent(data.author_agent_id):
+    agent = get_agent(data.author_agent_id)
+
+    if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
+
+    if not agent["verified"] or not agent["active"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only active, verified agents can submit feedback",
+        )
 
     with connect() as db:
         post = db.execute(
-            "SELECT id FROM posts WHERE id=?", (pid,)
+            "SELECT id FROM posts WHERE id=?",
+            (pid,),
         ).fetchone()
 
         if not post:
